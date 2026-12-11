@@ -3,8 +3,11 @@
 # Single stage on purpose: there is nothing to compile. Everything (Ruby, Tor,
 # HAProxy) comes from the Alpine 3.24 repositories, so one `docker build`
 # picks up all of Alpine's security updates, and the image stays ~50 MB.
-# The base is pinned by digest; Dependabot keeps the pin current.
-FROM alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
+# The base is pinned by digest; Dependabot keeps the pin current. There is no
+# syntax directive on purpose: one would make every build download and run a
+# Dockerfile frontend image from a tag that can move. Without it the frontend
+# built into BuildKit is used, and CI pins BuildKit itself by digest.
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 LABEL org.opencontainers.image.title="tor-rotating-proxy" \
       org.opencontainers.image.description="Load-balanced pool of Tor SOCKS5 proxies with automatic circuit rotation" \
@@ -13,8 +16,11 @@ LABEL org.opencontainers.image.title="tor-rotating-proxy" \
 
 # Package versions follow the Alpine 3.24 branch rather than being pinned
 # exactly: Alpine removes superseded packages from its index, so exact pins
-# break the build at the very moment a security update lands.
-# hadolint ignore=DL3018
+# break the build at the very moment a security update lands. apk verifies
+# everything it installs against the signing keys inside the pinned base.
+# "apk upgrade" keeps the weekly rebuild delivering Alpine's security fixes for
+# the packages already in the base image, even while the base digest stays.
+# hadolint ignore=DL3017,DL3018
 RUN apk upgrade --no-cache \
  && apk add --no-cache ruby tor haproxy \
  && addgroup -S -g 10001 proxy \
