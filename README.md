@@ -188,46 +188,48 @@ docker run --rm -i hadolint/hadolint hadolint - < Dockerfile
 ```
 
 CI runs hadolint, a Trivy scan and a smoke test of the hardened container on
-every change and weekly; Dependabot proposes base-image and action updates.
+every change. Weekly it rebuilds from scratch and scans again, and also scans
+the `latest` image on Docker Hub, so a fix that Alpine has shipped but no
+release carries yet shows up as a failed run. Dependabot proposes base-image
+and action updates.
 
 Releasing
 ---------
 
-Publishing runs in a GitHub Environment named `dockerhub` that holds the
-Docker Hub credentials and requires your approval for every run, so a
-compromised workflow or dependency cannot push to Hub on its own. One-time
-setup (repository Settings, Environments, New environment `dockerhub`):
+Docker Hub credentials live in two GitHub Environments, each restricted to
+the refs that need it; no run waits for approval. One-time setup (repository
+Settings, Environments; under *Deployment branches and tags* pick *Selected
+branches and tags*):
 
-1. **Deployment protection rules**: enable *Required reviewers* and add
-   yourself. Leave *Prevent self-review* off on a single-maintainer repo.
-2. **Deployment branches and tags**: *Selected branches and tags*, add the
-   branch `master` and the tag pattern `v*`. Nothing else can use the
-   environment's secrets.
-3. **Environment secrets**: `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`, a
-   Docker Hub access token. Pushing images needs Read & Write scope; syncing
-   the README to the Hub overview needs Read, Write & Delete, because that is
-   what Hub's repository-description API requires.
-4. Remove any repository-level secrets with the same names, so the token is
-   reachable only through the protected environment.
+| Environment | Deployment branches and tags | Environment secret `DOCKERHUB_TOKEN` |
+|---|---|---|
+| `dockerhub` | tag pattern `v*` | Docker Hub token with Read & Write scope (pushes images) |
+| `dockerhub-readme` | branch `master` | Docker Hub token with Read, Write & Delete scope, which Hub's repository-description API requires |
 
-Required reviewers are available on public repositories and paid plans.
+`DOCKERHUB_USERNAME` stays a repository secret. Delete any repository-level
+`DOCKERHUB_TOKEN`: then no other branch can read a token, and a release build
+never holds one that can delete repositories.
 
 What then happens:
 
-* A push to `master` that changes `README.md` queues **Sync README to Docker
-  Hub**. The run shows *Review deployments*; approve it and the overview on
-  Hub is replaced. Other pushes do not ask. Run it by hand any time from the
-  Actions tab (*CI*, *Run workflow*).
-* Pushing a version tag queues **Publish image**, which, once approved,
-  builds `linux/amd64` and `linux/arm64` with SBOM and provenance
-  attestations and pushes them, after lint, scan and smoke test have passed:
+* A push to `master` that changes `README.md` replaces the overview on Docker
+  Hub. Run it by hand any time from the Actions tab (*CI*, *Run workflow*).
+* Pushing a version tag builds `linux/amd64` and `linux/arm64` from scratch,
+  with SBOM and provenance attestations, and pushes them after lint, scan and
+  smoke test have passed. The build provenance is also signed and recorded
+  through GitHub artifact attestations:
 
   ```bash
   git tag -a v2.0.1 -m "tor-rotating-proxy 2.0.1"
   git push origin v2.0.1        # -> tags 2.0.1, 2.0 and latest on Docker Hub
   ```
 
-Unapproved runs wait up to 30 days and then fail; rejecting one is harmless.
+To check that an image was built from this repository by its CI:
+
+```bash
+gh attestation verify oci://docker.io/shaddysignal/tor-rotating-proxy:2.0.1 \
+  --repo shaddysignal/tor-rotating-proxy
+```
 
 Files: [Dockerfile](Dockerfile), [tor_proxy.rb](tor_proxy.rb) (supervisor,
 config, SOCKS5 and control-port clients), [start.rb](start.rb),
