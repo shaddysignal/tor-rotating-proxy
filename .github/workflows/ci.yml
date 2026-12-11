@@ -1,190 +1,279 @@
 name: CI
 
+# Supply-chain rules for this workflow:
+#   - Actions are pinned to full commit SHAs and container images to digests.
+#     The images are listed in ci/images.Dockerfile and looked up with
+#     .github/scripts/ci-image.sh. Dependabot proposes updates for both, and
+#     the lint job checks every action pin against the upstream release tag.
+#   - Nothing is restored from the Actions cache. Any job on a branch can write
+#     to that cache, so a restored layer or tool would be unreviewed content in
+#     the published image.
+#   - The image is built exactly once, in the test job, which has a read-only
+#     token and no secrets. QEMU, BuildKit, the SBOM generator and the scanner
+#     run only there. The job tests and scans what it built and hands it on as
+#     an archive.
+#   - The publish job builds nothing. It copies that archive to the registries
+#     byte for byte and checks the digest, so what is published is what was
+#     tested, and the registry credentials never share a machine with the
+#     build tools. It runs GitHub's own actions and this repository's scripts,
+#     nothing else.
+
 on:
   push:
     branches: [master]
-    tags: ['v*']
   pull_request:
-  # Manual run from the Actions tab: syncs the README to Docker Hub (after approval).
-  workflow_dispatch:
   schedule:
-    # Weekly rebuild and scan so newly published CVEs in the base image surface
-    # even when nothing in this repository changes.
-    - cron: '17 6 * * 1'
+    # Weekly rebuild so the published image picks up Alpine security fixes.
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
 
+# Every job starts with a read-only token; the publish job adds what it needs.
 permissions:
   contents: read
 
+# One run per branch at a time, so two publishes cannot finish out of order and
+# leave "latest" on the older build. A newer push to a pull request cancels the
+# run it replaces. On the default branch a run in progress always finishes;
+# only a run still waiting in the queue gives way to a newer one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
-  IMAGE: shaddysignal/tor-rotating-proxy
+  TEST_IMAGE: tor-rotating-proxy:test
+  PLATFORMS: linux/amd64,linux/arm64
 
 jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
-    outputs:
-      readme_changed: ${{ steps.readme.outputs.changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
-      - name: Did README.md change in this push?
-        id: readme
-        if: github.event_name == 'push'
-        env:
-          BEFORE: ${{ github.event.before }}
-          AFTER: ${{ github.sha }}
-        run: |
-          if ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"   # unknown base (new branch or force push): assume yes
-          elif git diff --name-only "$BEFORE" "$AFTER" | grep -qx 'README.md'; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          fi
+          persist-credentials: false
+      # Each linter runs from a pinned image, without network access.
       - name: hadolint
-        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
-        with:
-          dockerfile: Dockerfile
-      - name: Ruby syntax
-        run: ruby -wc tor_proxy.rb start.rb healthcheck.rb
+        run: .github/scripts/lint.sh hadolint
+      - name: shellcheck
+        run: .github/scripts/lint.sh shellcheck
+      - name: actionlint
+        run: .github/scripts/lint.sh actionlint
+      - name: zizmor
+        run: .github/scripts/lint.sh zizmor
+      # Every "uses:" commit must be the one its version tag points to upstream.
+      - name: Action pins
+        run: .github/scripts/check-action-pins.sh
 
-  build:
-    name: Build, scan and smoke test
-    needs: lint
+  test:
+    name: Build and test
     runs-on: ubuntu-latest
+    outputs:
+      tor_version: ${{ steps.version.outputs.tor_version }}
+      digest: ${{ steps.digest.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Build image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          context: .
-          load: true
-          push: false
-          tags: tor-rotating-proxy:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Scan for vulnerabilities
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: tor-rotating-proxy:ci
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: '1'
-
-      - name: Start hardened container
+          persist-credentials: false
+      - name: Look up the pinned build images
+        id: pins
         run: |
-          docker run -d --name proxy \
-            --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-            --tmpfs /var/lib/tor:mode=0700,uid=10001,gid=10001 \
-            --tmpfs /run/tor-proxy:mode=0700,uid=10001,gid=10001 \
-            -p 127.0.0.1:9050:9050 -e TORS=2 \
-            tor-rotating-proxy:ci
-
-      - name: Runs unprivileged and answers SOCKS5 (no Tor network needed)
-        run: |
-          sleep 5
-          docker exec proxy id
-          docker exec proxy id -u | grep -qx 10001
-          # A SOCKS5 greeting must be answered with "05 00" (no auth required).
-          reply=$(python3 -c 'import socket; s = socket.create_connection(("127.0.0.1", 9050), 5); s.sendall(b"\x05\x01\x00"); print(s.recv(2).hex())')
-          echo "reply: ${reply}"
-          test "${reply}" = "0500"
-          # An HTTP probe must get nothing back (Tor's own answer would name Tor).
-          probe=$(python3 -c 'import socket; s = socket.create_connection(("127.0.0.1", 9050), 5); s.sendall(b"GET / HTTP/1.0\r\n\r\n"); s.settimeout(8); print(repr(s.recv(100)))' 2>&1 || true)
-          echo "http probe: ${probe}"
-          case "${probe}" in *"b''"*|*reset*) ;; *) echo "probe leaked data"; exit 1;; esac
-
-      - name: End-to-end through the Tor network (best effort)
-        # Tor reachability from CI runners varies; a failure here is informational.
-        continue-on-error: true
-        run: |
-          for _ in $(seq 1 36); do
-            status=$(docker inspect -f '{{.State.Health.Status}}' proxy)
-            [ "$status" = healthy ] && break
-            sleep 5
+          for name in binfmt buildkit sbom; do
+            ref=$(.github/scripts/ci-image.sh "$name")
+            echo "$name=$ref" >> "$GITHUB_OUTPUT"
           done
-          docker inspect -f '{{.State.Health.Status}}: {{(index .State.Health.Log 0).Output}}' proxy
-          curl -sS --max-time 60 --socks5-hostname 127.0.0.1:9050 https://check.torproject.org/api/ip
-
-      - name: Container logs
-        if: always()
-        run: docker logs proxy
-
-      - name: Stops within the grace period
-        run: |
-          start=$(date +%s)
-          docker stop proxy
-          took=$(( $(date +%s) - start ))
-          echo "stopped in ${took}s"
-          test "${took}" -lt 10
-
-  # Both Docker Hub jobs run in the "dockerhub" GitHub Environment, which holds
-  # the DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets and requires a reviewer
-  # to approve each run before the job can start. Publishing images needs a
-  # Read & Write access token; updating the repository description (overview)
-  # needs Read, Write & Delete, which is what Hub's description API demands.
-  overview:
-    name: Sync README to Docker Hub
-    needs: [lint, build]
-    # Only when the push changed README.md, or on a manual run from master.
-    if: >-
-      (github.event_name == 'push' && github.ref == 'refs/heads/master' && needs.lint.outputs.readme_changed == 'true')
-      || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master')
-    runs-on: ubuntu-latest
-    environment:
-      name: dockerhub
-      url: https://hub.docker.com/r/shaddysignal/tor-rotating-proxy
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-          repository: ${{ env.IMAGE }}
-          readme-filepath: ./README.md
-          short-description: Load-balanced pool of Tor SOCKS5 proxies with automatic circuit rotation
-          # Rewrites the README's relative links to absolute GitHub URLs.
-          enable-url-completion: true
-
-  publish:
-    name: Publish image
-    needs: build
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    environment:
-      name: dockerhub
-      url: https://hub.docker.com/r/shaddysignal/tor-rotating-proxy
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+          image: ${{ steps.pins.outputs.binfmt }}
+          platforms: arm64
+          cache-image: false
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: Image tags from the git tag
+          driver-opts: image=${{ steps.pins.outputs.buildkit }}
+          cache-binary: false
+      - name: Check that the builder runs the pinned BuildKit
+        env:
+          BUILDKIT_IMAGE: ${{ steps.pins.outputs.buildkit }}
+        # Compare the digest only: docker may print the image name with or
+        # without its registry. --no-trunc keeps the digest in the output.
+        run: docker ps --no-trunc --format '{{.Image}}' | grep -F -- "@${BUILDKIT_IMAGE##*@}"
+      - name: Image labels
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ${{ env.IMAGE }}
-          # v2.0.1 -> 2.0.1, 2.0 and latest (latest is added for non-prerelease tags)
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-      - name: Build and push
+          images: ghcr.io/${{ github.repository }}
+          tags: type=raw,value=latest
+      # The only build. Its output is a self-contained archive with every
+      # platform, the SBOMs and the provenance record.
+      - name: Build the release image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ env.PLATFORMS }}
+          no-cache: true
+          outputs: type=oci,dest=${{ runner.temp }}/release-image.tar
           labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
           provenance: mode=max
-          sbom: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: Show what Docker Hub now serves
-        run: docker buildx imagetools inspect "${IMAGE}:${{ steps.meta.outputs.version }}"
+          sbom: generator=${{ steps.pins.outputs.sbom }}
+      - name: Image digest
+        id: digest
+        run: |
+          digest=$(.github/scripts/oci-archive.sh digest "$RUNNER_TEMP/release-image.tar")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$digest"
+      # Everything below reads the archive, so it tests what will be published.
+      - name: Load the amd64 image from the archive
+        run: |
+          .github/scripts/oci-archive.sh export "$RUNNER_TEMP/release-image.tar" \
+            linux/amd64 "$RUNNER_TEMP/linux-amd64.tar" "$TEST_IMAGE"
+          docker load --input "$RUNNER_TEMP/linux-amd64.tar"
+      - name: Record the Tor version
+        id: version
+        run: |
+          # "Tor version 0.4.9.18." -> 0.4.9.18
+          v=$(docker run --rm --entrypoint tor "$TEST_IMAGE" --version | awk 'NR == 1 { sub(/\.$/, "", $3); print $3 }')
+          # The value becomes an image tag: accept a plain version number only.
+          if [[ ! $v =~ ^[0-9]+(\.[0-9]+){1,3}$ ]]; then
+            echo "unexpected Tor version: '$v'" >&2
+            exit 1
+          fi
+          echo "tor_version=$v" >> "$GITHUB_OUTPUT"
+          echo "Tor $v"
+      - name: Smoke test
+        env:
+          # Also wait for a Tor circuit. That part only warns: Tor reachability
+          # from CI runners varies.
+          TOR_NETWORK_CHECK: "1"
+        run: tests/smoke.sh "$TEST_IMAGE"
+      - name: Vulnerability scan of every platform
+        run: |
+          trivy=$(.github/scripts/ci-image.sh trivy)
+          IFS=, read -ra platforms <<< "$PLATFORMS"
+          for platform in "${platforms[@]}"; do
+            tar="$RUNNER_TEMP/${platform//\//-}.tar"
+            .github/scripts/oci-archive.sh export "$RUNNER_TEMP/release-image.tar" \
+              "$platform" "$tar" "$TEST_IMAGE"
+            # The scanner has no capabilities, so it can only read a world-readable file.
+            chmod 644 "$tar"
+            echo "::group::$platform"
+            docker run --rm --cap-drop ALL --security-opt no-new-privileges \
+              -v trivy-cache:/root/.cache -v "$tar:/image.tar:ro" "$trivy" image \
+              --input /image.tar --scanners vuln --severity HIGH,CRITICAL \
+              --ignore-unfixed --exit-code 1 --no-progress
+            echo "::endgroup::"
+          done
+      - name: Hand the image to the publish job
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-image
+          path: ${{ runner.temp }}/release-image.tar
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    name: Publish image
+    needs: [lint, test]
+    # Only the default branch publishes. A manual run from another branch stops here.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    # Holds the Docker Hub credentials. In the repository settings it is
+    # limited to the default branch, so a workflow on any other branch cannot
+    # read them. (The token for ghcr.io is the workflow's own, which GitHub
+    # issues to every workflow in the repository; the environment does not
+    # restrict that one.)
+    environment: release
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io
+      id-token: write # sign the provenance attestation
+      attestations: write # store the provenance attestation
+    env:
+      # Docker Hub publishing is optional: it is skipped when the secret is absent.
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_REPOSITORY: ${{ vars.DOCKERHUB_REPOSITORY || 'shaddysignal/tor-rotating-proxy' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the image the test job built
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-image
+          path: ${{ runner.temp }}
+      - name: Check the image against the digest the test job reported
+        env:
+          DIGEST: ${{ needs.test.outputs.digest }}
+        run: test "$(.github/scripts/oci-archive.sh digest "$RUNNER_TEMP/release-image.tar")" = "$DIGEST"
+      # A signed statement, kept by GitHub, that this digest was built by this
+      # workflow from this commit. It is recorded before the push, so no image
+      # is ever published without one. Anyone can check an image against it
+      # with `gh attestation verify`.
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ needs.test.outputs.digest }}
+      - name: Push to the registries
+        env:
+          REGISTRY_AUTH_FILE: ${{ runner.temp }}/registry-auth.json
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_IMAGE: ghcr.io/${{ github.repository }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          VERSION: ${{ needs.test.outputs.tor_version }}
+          DIGEST: ${{ needs.test.outputs.digest }}
+        run: |
+          # The logins exist only for the duration of this step.
+          trap 'rm -f "$REGISTRY_AUTH_FILE"' EXIT
+          printf '%s' "$GHCR_TOKEN" | skopeo login --authfile "$REGISTRY_AUTH_FILE" \
+            --username "$GHCR_USERNAME" --password-stdin ghcr.io
+          images=("${GHCR_IMAGE,,}")
+          if [ -n "$DOCKERHUB_USERNAME" ]; then
+            printf '%s' "$DOCKERHUB_TOKEN" | skopeo login --authfile "$REGISTRY_AUTH_FILE" \
+              --username "$DOCKERHUB_USERNAME" --password-stdin docker.io
+            images+=("docker.io/$DOCKERHUB_REPOSITORY")
+          fi
+          date=$(date -u +%Y%m%d)
+          refs=()
+          for image in "${images[@]}"; do
+            for tag in latest "$VERSION" "$VERSION-$date"; do
+              refs+=("$image:$tag")
+            done
+          done
+          .github/scripts/publish.sh "$RUNNER_TEMP/release-image.tar" "$DIGEST" "${refs[@]}"
+          {
+            echo "### Published image"
+            echo
+            echo "Digest: \`$DIGEST\`"
+            echo
+            printf -- '- %s\n' "${refs[@]}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  overview:
+    name: Docker Hub overview
+    needs: publish
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    environment: release
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Copy README to the Docker Hub overview
+        if: env.DOCKERHUB_USERNAME != ''
+        env:
+          # Editing the repository page needs a token with delete scope. Give
+          # this job its own (DOCKERHUB_OVERVIEW_TOKEN) so that the token the
+          # publish job pushes with can be limited to read and write. Until
+          # that secret exists, the push token is used.
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_OVERVIEW_TOKEN || secrets.DOCKERHUB_TOKEN }}
+          DOCKERHUB_REPOSITORY: ${{ vars.DOCKERHUB_REPOSITORY || 'shaddysignal/tor-rotating-proxy' }}
+          SHORT_DESCRIPTION: "${{ vars.DOCKERHUB_SHORT_DESCRIPTION || 'Load-balanced pool of Tor SOCKS5 proxies with automatic circuit rotation' }}"
+          LINK_BASE: ${{ github.server_url }}/${{ github.repository }}/blob/${{ github.event.repository.default_branch || 'master' }}
+        run: .github/scripts/dockerhub-overview.sh

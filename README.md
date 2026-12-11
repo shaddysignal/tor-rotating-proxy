@@ -156,6 +156,40 @@ from Tor's directory and circuit traffic: health checks read Tor's status over
 the control socket. Setting `TEST_HOST` adds a periodic DNS resolution through
 each client's exit. Rotation timing is jittered.
 
+**Updates.** The image is rebuilt every week from a digest-pinned
+`alpine:3.24` base with Alpine's current package updates applied, and the
+build fails on HIGH or CRITICAL findings that have a fix. Every build is
+published as `latest`, as the Tor version it contains (for example
+`0.4.9.18`) and as that version with the build date (`0.4.9.18-20261211`).
+Pin the image digest, or at least a dated tag, when you need reproducible
+deployments.
+
+**Supply chain.** Every action and container image the build pipeline uses is
+pinned: the GitHub Actions by commit SHA, checked against the upstream release
+tag on every run, and BuildKit, QEMU, the SBOM generator, the linters and the
+scanner by image digest. Updates arrive as Dependabot pull requests, normally
+no sooner than a week after a release. Nothing is restored from caches.
+
+The image is built once, in a job that holds no credentials. That job runs the
+smoke test on the amd64 image and scans every platform. A separate job, which
+runs no build tools, then copies exactly that image to the registries and
+checks the digest, so what is published is what was tested. Each published
+image has an SBOM and a provenance record attached, and GitHub keeps a signed
+attestation that ties the image digest to the workflow run that built it.
+Check an image against it with the GitHub CLI:
+
+```bash
+gh attestation verify oci://ghcr.io/shaddysignal/tor-rotating-proxy:latest \
+  --repo shaddysignal/tor-rotating-proxy \
+  --signer-workflow shaddysignal/tor-rotating-proxy/.github/workflows/ci.yml \
+  --source-ref refs/heads/master
+```
+
+The Docker Hub image has the same digest and is checked the same way, with
+`oci://docker.io/shaddysignal/tor-rotating-proxy:latest`. The check fails for
+an image that was not built by this workflow on the `master` branch. Tags
+from before attestations were introduced have none.
+
 **Anonymity caveat.** This is an IP-rotation tool. Many parallel Tor clients
 with short-lived circuits (and entry guards disabled by default) trade some
 of Tor's anonymity properties for throughput and address diversity. Do not
@@ -178,61 +212,38 @@ Operations
 * Rotation and check results are logged at `info`, for example
   `supervisor: 8/8 instances healthy`.
 
-Development
------------
+Building and testing
+--------------------
 
 ```bash
-docker build -t tor-rotating-proxy:dev .
-ruby -wc tor_proxy.rb start.rb healthcheck.rb
-docker run --rm -i hadolint/hadolint hadolint - < Dockerfile
+docker build -t tor-rotating-proxy:test .
+tests/smoke.sh tor-rotating-proxy:test
+.github/scripts/lint.sh
 ```
 
-CI runs hadolint, a Trivy scan and a smoke test of the hardened container on
-every change and weekly; Dependabot proposes base-image and action updates.
+The smoke test starts the image hardened on a private network and checks the
+SOCKS5 front end, that an HTTP probe gets no answer, the unprivileged user,
+the dropped capabilities, the read-only root, the disabled stats page and a
+prompt shutdown; with `TOR_NETWORK_CHECK=1` it also waits for a Tor circuit.
+`lint.sh` runs hadolint, shellcheck, actionlint and zizmor from pinned images,
+without network access. CI runs the linters, builds the image for every
+platform, runs the smoke test and a Trivy scan on that build, and on `master`
+(every push, and weekly) publishes it to
+`ghcr.io/shaddysignal/tor-rotating-proxy` and Docker Hub. After a publish it
+copies this README to the Docker Hub overview.
 
-Releasing
----------
-
-Publishing runs in a GitHub Environment named `dockerhub` that holds the
-Docker Hub credentials and requires your approval for every run, so a
-compromised workflow or dependency cannot push to Hub on its own. One-time
-setup (repository Settings, Environments, New environment `dockerhub`):
-
-1. **Deployment protection rules**: enable *Required reviewers* and add
-   yourself. Leave *Prevent self-review* off on a single-maintainer repo.
-2. **Deployment branches and tags**: *Selected branches and tags*, add the
-   branch `master` and the tag pattern `v*`. Nothing else can use the
-   environment's secrets.
-3. **Environment secrets**: `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`, a
-   Docker Hub access token. Pushing images needs Read & Write scope; syncing
-   the README to the Hub overview needs Read, Write & Delete, because that is
-   what Hub's repository-description API requires.
-4. Remove any repository-level secrets with the same names, so the token is
-   reachable only through the protected environment.
-
-Required reviewers are available on public repositories and paid plans.
-
-What then happens:
-
-* A push to `master` that changes `README.md` queues **Sync README to Docker
-  Hub**. The run shows *Review deployments*; approve it and the overview on
-  Hub is replaced. Other pushes do not ask. Run it by hand any time from the
-  Actions tab (*CI*, *Run workflow*).
-* Pushing a version tag queues **Publish image**, which, once approved,
-  builds `linux/amd64` and `linux/arm64` with SBOM and provenance
-  attestations and pushes them, after lint, scan and smoke test have passed:
-
-  ```bash
-  git tag -a v2.0.1 -m "tor-rotating-proxy 2.0.1"
-  git push origin v2.0.1        # -> tags 2.0.1, 2.0 and latest on Docker Hub
-  ```
-
-Unapproved runs wait up to 30 days and then fail; rejecting one is harmless.
+Publishing uses the `release` environment of the GitHub repository. Its
+secrets are `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` (an access token with read
+and write scope, used to push) and `DOCKERHUB_OVERVIEW_TOKEN` (read, write and
+delete scope, used only to update the overview; without it `DOCKERHUB_TOKEN`
+is used and needs that scope itself). `.github/scripts/repo-settings.sh`
+applies the repository settings the pipeline relies on: the environment's
+branch restriction, the allowed actions and the rules for the default branch.
 
 Files: [Dockerfile](Dockerfile), [tor_proxy.rb](tor_proxy.rb) (supervisor,
 config, SOCKS5 and control-port clients), [start.rb](start.rb),
 [healthcheck.rb](healthcheck.rb), [haproxy.cfg.erb](haproxy.cfg.erb),
-[compose.yaml](compose.yaml).
+[compose.yaml](compose.yaml), [tests/smoke.sh](tests/smoke.sh).
 
 Further reading
 ---------------
